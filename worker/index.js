@@ -1,95 +1,86 @@
-// Meteostanice Padařovice na Cloudflare.
-// - scheduled (každou minutu): stáhne aktuální hodnoty z Ecowitt API a uloží je do D1 (tabulka mereni).
-//   Nahrazuje scripts/dbinsert.php volaný z Google Cloud Scheduleru.
-// Klíče jsou jen jako secrets Workeru: ECOWITT_APPLICATION_KEY, ECOWITT_API_KEY, ECOWITT_MAC.
+// Meteostanice Padařovice na Cloudflare (port PHP aplikace z WEDOS).
+// - scheduled (každou minutu): měření z Ecowitt → D1 (mereni), každých 10 minut přepočet denních souhrnů (dny)
+// - fetch: stránky pod /meteostanice-padarovice/ (HTML z D1), statické soubory z assets (css, obrázky)
+// Adresy fragmentů zůstávají jako v PHP (scripts/tabs/*.php, scripts/ajax/aktualne.php), aby fungoval původní JavaScript.
+// Secrets: ECOWITT_APPLICATION_KEY, ECOWITT_API_KEY, ECOWITT_MAC, IPGEO_API_KEY.
+import { nastaveni, mistniCas, posunDen } from './lib.js';
+import { PREPOCET_DNU } from './sql/dny.js';
+import { zapisMereni } from './sber.js';
+import * as stranka from './stranky/index.js';
+import * as ajaxAktualne from './stranky/ajax-aktualne.js';
+import * as tabAktualne from './stranky/tab-aktualne.js';
+import * as tabDlouhodoby from './stranky/tab-dlouhodoby-vyvoj.js';
+import * as tabStatistiky from './stranky/tab-statistiky.js';
+import * as tabRekordy from './stranky/tab-rekordy.js';
+import * as tabHistorie from './stranky/tab-historie.js';
 
-const TZ = 'Europe/Prague';
+export const BASE = '/meteostanice-padarovice';
+
+// cesta → [modul, doba platnosti v mezipaměti (s)]
+const STRANKY = {
+  '/': [stranka, 60],
+  '/index.php': [stranka, 60],
+  '/scripts/ajax/aktualne.php': [ajaxAktualne, 60],
+  '/scripts/tabs/aktualne.php': [tabAktualne, 120],
+  '/scripts/tabs/dlouhodoby-vyvoj.php': [tabDlouhodoby, 600],
+  '/scripts/tabs/statistiky.php': [tabStatistiky, 3600],
+  '/scripts/tabs/rekordy.php': [tabRekordy, 600],
+  '/scripts/tabs/historie.php': [tabHistorie, 600],
+};
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(zapisMereni(env));
+    ctx.waitUntil((async () => {
+      await zapisMereni(env);
+      const min = new Date(event.scheduledTime).getUTCMinutes();
+      if (min % 10 === 0) await prepocetDnu(env);
+    })());
   },
-  async fetch(request, env) {
-    return new Response('Nenalezeno.', { status: 404 });
+
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.hostname === 'www.tomaskrupicka.cz') { url.hostname = 'tomaskrupicka.cz'; return Response.redirect(url.href, 301); }
+    let path = url.pathname;
+    if (path === BASE) return Response.redirect(`${url.origin}${BASE}/${url.search}`, 301);
+    if (!path.startsWith(`${BASE}/`)) return new Response('Nenalezeno.', { status: 404 });
+    path = path.slice(BASE.length);
+    if (path === '/scripts/dbinsert.php') return new Response('Zápis měření běží na Cloudflare (časovač Workeru).', { status: 410 });
+    const hit = STRANKY[path];
+    if (!hit) return env.ASSETS.fetch(request);
+    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
+    const [modul, ttl] = hit;
+
+    // mezipaměť podle celé URL (jazyk, jednotka, den historie)
+    const cache = typeof caches !== 'undefined' ? caches.default : null;
+    const key = new Request(url.href, { method: 'GET' });
+    if (cache) { const c = await cache.match(key); if (c) return c; }
+    const ctxStr = { env, db: env.DB, url, ...nastaveni(url), now: mistniCas(), base: BASE };
+    let html;
+    try {
+      html = await modul.render(ctxStr);
+    } catch (e) {
+      console.error('meteo render', path, e?.stack ?? e);
+      return new Response('Data jsou dočasně nedostupná.', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    }
+    const res = new Response(html, {
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': `public, max-age=${Math.min(ttl, 60)}`,
+        'X-Robots-Tag': url.hostname.endsWith('.workers.dev') ? 'noindex, nofollow' : '',
+      },
+    });
+    if (!url.hostname.endsWith('.workers.dev')) res.headers.delete('X-Robots-Tag');
+    if (cache) {
+      const toCache = new Response(html, res);
+      toCache.headers.set('Cache-Control', `public, max-age=${ttl}`);
+      ctx.waitUntil(cache.put(key, toCache));
+    }
+    return res;
   },
 };
 
-// Místní čas 'YYYY-MM-DD HH:MM:00' pro epochu v sekundách (zarovnáno na minutu, jako dbinsert.php).
-export function mistniMinuta(epoch) {
-  const d = new Date((epoch - (epoch % 60)) * 1000);
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(d).map((x) => [x.type, x.value]));
-  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:00`;
-}
-
-// Převod odpovědi Ecowitt API v3 (device/real_time) na řádek tabulky; stejná pravidla jako dbinsert.php.
-export function radekZEcowittu(data, now = Math.floor(Date.now() / 1000)) {
-  const g = (...path) => path.reduce((n, k) => (n && typeof n === 'object' && k in n ? n[k] : undefined), data);
-  const num = (v) => (v !== undefined && v !== null && v !== '' && !Number.isNaN(Number(v)) ? Number(v) : null);
-  const clamp = (v, a, b) => (v === null ? null : Math.max(a, Math.min(b, v)));
-  const nn = (v) => Math.max(0, v ?? 0);
-  const epoch = num(g('time')) ?? now;
-  const d = data.data ?? {};
-  const v = (...p) => num(g('data', ...p, 'value'));
-  const wdir = v('wind', 'wind_direction');
-  const row = {
-    date_time: mistniMinuta(epoch),
-    temperature: v('outdoor', 'temperature'),
-    humidity: clamp(v('outdoor', 'humidity'), 0, 100),
-    dew_point: v('outdoor', 'dew_point'),
-    temperature_apparent: v('outdoor', 'feels_like'),
-    pressure_QNH: v('pressure', 'relative'),
-    exposure: nn(v('solar_and_uvi', 'solar')),
-    uvi: clamp(v('solar_and_uvi', 'uvi'), 0, 50),
-    wind_speed: nn(v('wind', 'wind_speed')),
-    wind_gust: nn(v('wind', 'wind_gust')),
-    wind_direction: wdir === null ? null : ((wdir % 360) + 360) % 360,
-    rain_daily: nn(v('rainfall', 'daily')),
-    rain_event: nn(v('rainfall', 'event')),
-    rain_rate: nn(v('rainfall', 'rain_rate')),
-    rain_hourly: nn(v('rainfall', '1_hour')),
-    rain_weekly: nn(v('rainfall', 'weekly')),
-    rain_monthly: nn(v('rainfall', 'monthly')),
-    rain_yearly: nn(v('rainfall', 'yearly')),
-  };
-  if (!d || (row.pressure_QNH === null && row.temperature === null)) return null;
-  // celá čísla jako v MySQL (TINYINT/SMALLINT), chybějící = 0
-  row.humidity = row.humidity === null ? 0 : Math.round(row.humidity);
-  row.uvi = row.uvi === null ? 0 : Math.round(row.uvi);
-  row.wind_direction = row.wind_direction === null ? 0 : Math.round(row.wind_direction);
-  return row;
-}
-
-const SLOUPCE = ['date_time', 'humidity', 'pressure_QNH', 'exposure', 'uvi', 'temperature', 'wind_speed', 'wind_direction',
-  'dew_point', 'rain_rate', 'rain_event', 'rain_daily', 'rain_hourly', 'rain_weekly', 'rain_monthly', 'rain_yearly',
-  'temperature_apparent', 'wind_gust'];
-
-async function zapisMereni(env) {
-  if (!env.ECOWITT_APPLICATION_KEY || !env.ECOWITT_API_KEY || !env.ECOWITT_MAC) {
-    console.error('meteo: chybí secrets ECOWITT_*');
-    return;
-  }
-  const q = new URLSearchParams({
-    application_key: env.ECOWITT_APPLICATION_KEY, api_key: env.ECOWITT_API_KEY, mac: env.ECOWITT_MAC,
-    temp_unitid: '1', pressure_unitid: '3', wind_speed_unitid: '7', rainfall_unitid: '12',
-  });
-  let data;
-  try {
-    const r = await fetch(`https://api.ecowitt.net/api/v3/device/real_time?${q}`, { cf: { cacheTtl: 0 } });
-    data = await r.json();
-  } catch (e) {
-    console.error('meteo: Ecowitt nedostupný', e?.message);
-    return;
-  }
-  if (!data || data.code !== 0 || !data.data || Array.isArray(data.data)) {
-    console.error('meteo: Ecowitt odpověď bez dat', data?.code, data?.msg);
-    return;
-  }
-  const row = radekZEcowittu(data);
-  if (!row) return;
-  const ph = SLOUPCE.map(() => '?').join(', ');
-  const upd = SLOUPCE.slice(1).map((c) => `${c} = excluded.${c}`).join(', ');
-  await env.DB.prepare(`INSERT INTO mereni (${SLOUPCE.join(', ')}) VALUES (${ph}) ON CONFLICT(date_time) DO UPDATE SET ${upd}`)
-    .bind(...SLOUPCE.map((c) => row[c])).run();
+// Přepočet denních souhrnů pro dnešek a včerejšek (každých 10 minut).
+export async function prepocetDnu(env) {
+  const od = posunDen(mistniCas().ymd, -1);
+  await env.DB.prepare(PREPOCET_DNU).bind(od).run();
 }

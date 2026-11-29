@@ -1,11 +1,17 @@
-// Meteostanice Padařovice na Cloudflare: Worker s časovačem (zápis měření z Ecowitt každou minutu) a D1.
-// Secrets (nastavuje Tomáš, do repa nepatří): ECOWITT_APPLICATION_KEY, ECOWITT_API_KEY, ECOWITT_MAC.
+// Meteostanice Padařovice na Cloudflare: Worker s časovačem (zápis měření z Ecowitt každou minutu), D1 a stránky.
+// Secrets (nastavuje Tomáš, do repa nepatří): ECOWITT_APPLICATION_KEY, ECOWITT_API_KEY, ECOWITT_MAC, IPGEO_API_KEY.
+// Statické soubory (css, obrázky) jdou z public/ přímo, Worker jen pro stránky (run_worker_first) → mimo denní limit.
 {
   "$schema": "https://unpkg.com/wrangler@4.151.2/config-schema.json",
   "name": "tomaskrupicka-meteo",
   "main": "worker/index.js",
   "compatibility_date": "2026-11-29",
-  "workers_dev": false,
+  "workers_dev": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/meteostanice-padarovice", "/meteostanice-padarovice/", "/meteostanice-padarovice/index.php", "/meteostanice-padarovice/scripts/*"]
+  },
   "triggers": { "crons": ["* * * * *"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "meteostanice", "database_id": "93eac36d-9e25-4230-ba95-d2abd2fafb5b", "migrations_dir": "migrations" }
