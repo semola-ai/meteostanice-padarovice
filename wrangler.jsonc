@@ -16,5 +16,7 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "meteostanice", "database_id": "93eac36d-9e25-4230-ba95-d2abd2fafb5b", "migrations_dir": "migrations" }
   ],
+  // METEO_LAT a METEO_LON (souřadnice stanice) jsou jen v dashboardu, ne ve veřejném repu; keep_vars je při nasazení zachová.
+  "keep_vars": true,
   "observability": { "enabled": true }
 }
