@@ -1,6 +1,6 @@
 // Port scripts/tabs/aktualne.php včetně grafů scripts/grafy/aktualne/24-hodin.php a 5-dni.php (Highcharts).
 // Jeden dotaz přečte surová měření za posledních 7 dní (~10 tis. řádků, nic víc) a vše se spočítá tady:
-// 5min koše (24h graf), z nich 30min koše (7denní graf), min/max teploty dnes a za 7 dní a týdenní úhrn srážek
+// 5min koše (24h graf), 30min koše (7denní graf), min/max teploty dnes a za 7 dní a týdenní úhrn srážek
 // z přírůstků rain_daily. Agregace v SQL by D1 počítala dvakrát až čtyřikrát (GROUP BY přes dočasný strom, LAG).
 // Časy jsou místní (Europe/Prague) jako text 'YYYY-MM-DD HH:MM:SS'; MySQL NOW() - INTERVAL n DAY = stejný čas před n dny.
 import {
@@ -24,13 +24,10 @@ const [T, A, H, D, RR, RD, RW, P, EX, W, G] = [I.temperature, I.temperature_appa
   I.rain_rate, I.rain_daily, I.rain_weekly, I.pressure_QNH, I.exposure, I.wind_speed, I.wind_gust];
 
 // skupina = koš: počty a součty pro AVG (n*, s*), MAX/MIN jako v SQL; pevný tvar objektu kvůli rychlosti (10 tis. řádků)
-const SOUCTY = ['nt', 'st', 'na', 'sa', 'nh', 'sh', 'nd', 'sd', 'np', 'sp', 'ne', 'se', 'nw', 'sw'];
-const MAXIMA = ['rr', 'rd', 'rw', 'g', 'maxt'];
-const novaSkupina = (b) => ({
-  b, mint: null, maxt: null, rr: null, rd: null, rw: null, g: null,
+const novaSkupina = (b, pre = '', pul = false) => ({
+  b, pre, pul, mint: null, maxt: null, rr: null, rd: null, rw: null, g: null,
   nt: 0, st: 0, na: 0, sa: 0, nh: 0, sh: 0, nd: 0, sd: 0, np: 0, sp: 0, ne: 0, se: 0, nw: 0, sw: 0,
 });
-const pridejMax = (s, c, v) => { if (v !== null && v !== undefined && (s[c] === null || v > s[c])) s[c] = v; };
 const ok = (v) => v !== null && v !== undefined;
 
 // řádek (pole hodnot v pořadí SLOUPCE) → skupina
@@ -49,26 +46,12 @@ function pridej(s, r) {
   v = r[G]; if (ok(v) && (s.g === null || v > s.g)) s.g = v;
 }
 
-// sloučí skupiny se stejným klíčem (součty a počty sečte, maxima/minima vezme)
-function slouc(skupiny, klic) {
-  const out = new Map();
-  for (const s of skupiny) {
-    const k = klic(s);
-    const a = out.get(k);
-    if (!a) { out.set(k, { ...s, b: k }); continue; }
-    for (const c of SOUCTY) a[c] += s[c];
-    for (const c of MAXIMA) pridejMax(a, c, s[c]);
-    if (s.mint !== null && (a.mint === null || s.mint < a.mint)) a.mint = s.mint;
-  }
-  return [...out.values()];
-}
-
 // AVG() jako v MySQL: bez hodnot NULL; výsledek je DECIMAL se 4 desetinnými místy navíc
 // (DECIMAL(x,1) → 5 míst, celé číslo → 4 místa), na to se zaokrouhlí, jinak by se °F lišily v setinách na hranách
 const avg = (s, n, dec = 5) => (s[n] > 0 ? phpRound(s[`s${n.slice(1)}`] / s[n], dec) : null);
 const f = (v) => (v === null || v === undefined ? 0 : Number(v));
-// round(jednotkaTeploty((float)$x, $u, 0), 1)
-const tep = (v, u) => (u === 'F' ? phpRound(phpRound(1.8 * f(v) + 32, 1), 1) : phpRound(f(v), 1));
+// round(jednotkaTeploty((float)$x, $u, 0), 1); druhé zaokrouhlení nic nemění, jen by ztratilo zápornou nulu (PHP „-0“)
+const tep = (v, u) => (u === 'F' ? phpRound(1.8 * f(v) + 32, 1) : phpRound(f(v), 1));
 // číslo tak, jak ho vypíše PHP (json_encode i implode): -0 zůstává „-0“
 const num = (v) => (Object.is(v, -0) ? '-0' : String(v));
 const jsonPole = (a) => `[${a.map(num).join(',')}]`;
@@ -366,23 +349,38 @@ function teplotaKarta(v, u) {
   return jednotkaTeploty(v, u, 1);
 }
 
-export async function render(ctx) {
-  const { db, lang, u, now } = ctx;
-  const cas = now.hms;
-  const c1 = `${posunDen(now.ymd, -1)} ${cas}`;
-  const c7 = `${posunDen(now.ymd, -7)} ${cas}`;
-  const c8 = `${posunDen(now.ymd, -8)} ${cas}`;
-  const ce = mistniCas(now.epoch - 7 * 24 * 60 * 60).dt;
+// Řádky za 8 dní se čtou z D1 jednou za 5 minut a sdílí se mezi jazyky a jednotkami (mezipaměť Workeru).
+// Jedno načtení stojí ~10 tis. čtených řádků; bez sdílení by běžný provoz vyčerpal denní limit D1 zdarma (5 mil.).
+const SLOT = 300;
+async function radky(db, slot, c8, ce, c7) {
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  const key = new Request(`https://meteo.cache/aktualne-radky/${slot}`);
+  if (cache) { const hit = await cache.match(key); if (hit) return hit.json(); }
   const stmt = db.prepare(SQL).bind(c8, ce, c7);
   // raw() = pole hodnot bez názvů sloupců (méně dat z D1); náhrada D1 v tools/ ho nemá
   const rows = typeof stmt.raw === 'function'
     ? await stmt.raw()
     : (await stmt.all()).results.map((o) => SLOUPCE.map((c) => o[c]));
+  if (cache) await cache.put(key, new Response(JSON.stringify(rows), { headers: { 'Cache-Control': `public, max-age=${SLOT * 2}` } }));
+  return rows;
+}
+
+export async function render(ctx) {
+  const { db, lang, u } = ctx;
+  // výpočet vůči začátku aktuálního 5min okna, ať všechny varianty stránky sdílí stejná data
+  const slot = Math.floor(ctx.now.epoch / SLOT) * SLOT;
+  const now = mistniCas(slot);
+  const cas = now.hms;
+  const c1 = `${posunDen(now.ymd, -1)} ${cas}`;
+  const c7 = `${posunDen(now.ymd, -7)} ${cas}`;
+  const c8 = `${posunDen(now.ymd, -8)} ${cas}`;
+  const ce = mistniCas(now.epoch - 7 * 24 * 60 * 60).dt;
+  const rows = await radky(db, slot, c8, ce, c7);
 
   const dnes = `${now.ymd} 00:00:00`;
   let rainWeek = 0; let prevRain = null;
   let minWeek = null; let maxWeek = null; let minToday = null; let maxToday = null;
-  const kose24 = []; const kose5 = []; let k24 = null; let k5 = null;
+  const kose24 = []; const kose30 = []; let k24 = null; let k30 = null; let b5 = null; let pre5 = ''; let pul5 = false;
   for (const r of rows) {
     const dt = r[I.date_time];
     // týdenní úhrn srážek (PHP: řádky s rain_daily, přírůstek, při poklesu počitadla celá hodnota)
@@ -401,22 +399,28 @@ export async function render(ctx) {
         if (maxToday === null || t > maxToday) maxToday = t;
       }
     }
-    // 5min koš (FLOOR(UNIX_TIMESTAMP/300)*300 = minuty dolů na násobek 5); pro 7denní graf se skládají do 30min
-    const pul = dt.charCodeAt(15) >= 53; // druhá číslice minut >= '5'
-    if (!k5 || pul !== k5.pul || !dt.startsWith(k5.pre)) {
-      k5 = novaSkupina(`${dt.slice(0, 15)}${pul ? '5' : '0'}:00`);
-      k5.pre = dt.slice(0, 15); k5.pul = pul;
-      kose5.push(k5);
+    // 30min koš (7denní graf): minuty dolů na násobek 30
+    const pul30 = dt.charCodeAt(14) >= 51; // desítky minut >= '3'
+    if (!k30 || pul30 !== k30.pul || !dt.startsWith(k30.pre)) {
+      const pre = dt.slice(0, 14);
+      k30 = novaSkupina(`${pre}${pul30 ? '30' : '00'}:00`, pre, pul30);
+      kose30.push(k30);
     }
-    pridej(k5, r);
-    // 24 hodin: jen řádky od c1 (koš, do kterého c1 spadá, je proto neúplný jako v MySQL)
+    pridej(k30, r);
+    // 24 hodin: 5min koše (FLOOR(UNIX_TIMESTAMP/300)*300) jen z řádků od c1 (koš, do kterého c1 spadá, je proto
+    // neúplný jako v MySQL)
     if (dt >= c1) {
-      if (!k24 || k24.b !== k5.b) { k24 = novaSkupina(k5.b); kose24.push(k24); }
+      const pul = dt.charCodeAt(15) >= 53; // druhá číslice minut >= '5'
+      if (b5 === null || pul !== pul5 || !dt.startsWith(pre5)) {
+        pre5 = dt.slice(0, 15); pul5 = pul;
+        b5 = `${pre5}${pul ? '5' : '0'}:00`;
+        k24 = novaSkupina(b5, pre5, pul);
+        kose24.push(k24);
+      }
       pridej(k24, r);
     }
   }
   rainWeek = phpRound(rainWeek, 1);
-  const kose7 = slouc(kose5, (s) => `${s.b.slice(0, 14)}${Number(s.b.slice(14, 16)) < 30 ? '00' : '30'}:00`);
 
   const nadpis = (t) => `<table class='tabulkaDnes'>
         <tr>
@@ -439,7 +443,7 @@ export async function render(ctx) {
   </div>
 </div>`;
   h += nadpis(lang.graf5dni);
-  h += `<div class='graf' id='graf-5-dni'>${graf7(kose7, ctx)}</div>`;
+  h += `<div class='graf' id='graf-5-dni'>${graf7(kose30, ctx)}</div>`;
   h += `
 <div class='karty-wrap karty-wrap--tri'>
   <div class='kartapodgrafy ${barvaRameckuTeploty(minWeek)}'>

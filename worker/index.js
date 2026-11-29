@@ -18,10 +18,10 @@ export const BASE = '/meteostanice-padarovice';
 
 // cesta → [modul, doba platnosti v mezipaměti (s)]
 const STRANKY = {
-  '/': [stranka, 60],
-  '/index.php': [stranka, 60],
+  '/': [stranka, 300],
+  '/index.php': [stranka, 300],
   '/scripts/ajax/aktualne.php': [ajaxAktualne, 60],
-  '/scripts/tabs/aktualne.php': [tabAktualne, 120],
+  '/scripts/tabs/aktualne.php': [tabAktualne, 300],
   '/scripts/tabs/dlouhodoby-vyvoj.php': [tabDlouhodoby, 600],
   '/scripts/tabs/statistiky.php': [tabStatistiky, 3600],
   '/scripts/tabs/rekordy.php': [tabRekordy, 600],
