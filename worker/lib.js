@@ -25,6 +25,7 @@ export function phpNum(v) {
   if (v === null || v === undefined || v === '') return '';
   const n = Number(v);
   if (!Number.isFinite(n)) return String(v);
+  if (Object.is(n, -0)) return '-0';   // PHP vypisuje záporou nulu jako „-0“ (např. −17,8 °C ve °F)
   return String(Number.isInteger(n) ? n : Number(n.toPrecision(15)));
 }
 
