@@ -7,6 +7,8 @@
   "main": "worker/index.js",
   "compatibility_date": "2026-11-29",
   "workers_dev": true,
+  // Ostrá adresa (od přepnutí z WEDOS). Konkrétnější než routa blogu tomaskrupicka.cz/*.
+  "routes": [{ "pattern": "tomaskrupicka.cz/meteostanice-padarovice*", "zone_name": "tomaskrupicka.cz" }],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

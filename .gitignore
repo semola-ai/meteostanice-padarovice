@@ -7,3 +7,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# lokální běh wrangler
+.wrangler/
+node_modules/
