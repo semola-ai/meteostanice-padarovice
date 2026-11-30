@@ -1,47 +1,28 @@
-<?php declare(strict_types=1);
+// Vstupní stránka (port index.php): hlavička s aktuálními hodnotami, záložky Aktuálně a Historie vložené rovnou,
+// ostatní záložky si stránka dočítá (scripts/tabs/*.php). Přepínače jednotek větru a tlaku zrušené (km/h, hPa).
+import { e, renderMenuJazyky, renderMenuJednotky } from '../lib.js';
+import * as hlavicka from './hlavicka.js';
+import * as tabAktualne from './tab-aktualne.js';
+import * as tabHistorie from './tab-historie.js';
 
-// DEV režim: zapnout jen lokálně
-// ini_set('display_errors', '1'); error_reporting(E_ALL);
+const OBNOVENI_STRANKY = 360;   // s (config.php $obnoveniStranky)
+const AJAX_REFRESH_SEC = 60;    // s (config.php $ajaxRefreshSec)
 
-// Bezpečnější require
-require_once __DIR__ . '/config.php';                 // nastavení
-require_once __DIR__ . '/scripts/fce.php';            // pomocné funkce
-require_once __DIR__ . '/scripts/variableCheck.php';  // jazyk/jednotka
-
-// ── Pomocná funkce pro escapování výstupu ──────────────────────────────
-if (!function_exists('e')) {
-  function e(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
+// json_encode(…, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS)
+function jsonHex(s) {
+  return JSON.stringify(String(s)).replace(/</g, '\\u003C').replace(/>/g, '\\u003E').replace(/&/g, '\\u0026').replace(/'/g, '\\u0027');
 }
 
-// Pojistka proti rozbitému configu — whitelist je definovaný v scripts/variableCheck.php ($jazyky, $jednotky, $jednotkyVitr, $jednotkyTlak)
-$l  = in_array($l,  array_keys($jazyky),       true) ? $l  : 'cz';
-$u  = in_array($u,  array_keys($jednotky),     true) ? $u  : 'C';
-$uv = in_array($uv, array_keys($jednotkyVitr), true) ? $uv : 'k';
-$ut = in_array($ut, array_keys($jednotkyTlak), true) ? $ut : 'h';
-
-// Refresh: celé číslo ≥ 0
-$obnoveniStranky = isset($obnoveniStranky) && is_numeric($obnoveniStranky) && (int)$obnoveniStranky >= 0 ? (int)$obnoveniStranky : 0;
-
-// Query string pro ajax/tabs
-$q = http_build_query(['ja' => $l, 'je' => $u, 'jv' => $uv, 'jt' => $ut], '', '&', PHP_QUERY_RFC3986);
-
-// Pomocník na stavění URL s udržením parametrů
-function keep_params(array $extra = []): string {
-  $params = ['ja' => $_GET['ja'] ?? null, 'je' => $_GET['je'] ?? null, 'jv' => $_GET['jv'] ?? null, 'jt' => $_GET['jt'] ?? null];
-  foreach ($extra as $k => $v) $params[$k] = $v;
-  return '?' . http_build_query(array_filter($params, fn($v)=>$v!==null), '', '&', PHP_QUERY_RFC3986);
-}
-
-$__appBase = isset($appBasePath) ? rtrim((string)$appBasePath, '/') : '';
-$faviconHref = $__appBase === '' ? '/favicon.png' : $__appBase . '/favicon.png';
-
-$__host = $_SERVER['HTTP_HOST'] ?? 'localhost';
-$__req  = $_SERVER['REQUEST_URI'] ?? '';
-$canonicalUrl = 'https://' . $__host . ($__req !== '' ? preg_replace('/\?.*/', '', $__req) : ($__appBase === '' ? '/' : $__appBase . '/'));
-$htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
-?>
-<!doctype html>
-<html lang="<?= e($htmlLang) ?>">
+export async function render(ctx) {
+  const { url, l, u, lang, q, base } = ctx;
+  const htmlLang = l === 'en' ? 'en' : 'cs';
+  const canonicalUrl = `https://${url.host}${url.pathname}`;
+  const faviconHref = `${base}/favicon.png`;
+  const [hlavickaHtml, aktualneHtml, historieHtml] = await Promise.all([
+    hlavicka.render(ctx), tabAktualne.render(ctx), tabHistorie.render(ctx),
+  ]);
+  return `<!doctype html>
+<html lang="${e(htmlLang)}">
 <head>
   <meta charset="utf-8">
   <script>
@@ -55,15 +36,13 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
       } catch (e) {}
     }
   </script>
-  <title><?= e($lang['titulekstranky'] ?? 'Meteostanice') ?></title>
+  <title>${e(lang.titulekstranky ?? 'Meteostanice')}</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="canonical" href="<?= e($canonicalUrl) ?>">
-  <meta name="description" content="<?= e($lang['popisstranky'] ?? '') ?>">
+  <link rel="canonical" href="${e(canonicalUrl)}">
+  <meta name="description" content="${e(lang.popisstranky ?? '')}">
   <meta name="author" content="Tomáš Krupička, Michal Ševčík">
-  <link rel="icon" href="<?= e($faviconHref) ?>" type="image/png">
-  <?php if ($obnoveniStranky > 0): ?>
-    <meta http-equiv="refresh" content="<?= $obnoveniStranky ?>">
-  <?php endif; ?>
+  <link rel="icon" href="${e(faviconHref)}" type="image/png">
+  <meta http-equiv="refresh" content="${OBNOVENI_STRANKY}">
 
   <!-- CSS -->
   <link rel="stylesheet" href="css/css.css">
@@ -88,13 +67,13 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
 <script>
   // Lazy načítání obsahu do tabů
   var loadingImage = '<p><img src="./images/loading.gif" alt="Načítání…"></p>';
-  var TAB_LOAD_ERR = <?= json_encode($lang['err_tab_load'] ?? '', JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS) ?>;
+  var TAB_LOAD_ERR = ${jsonHex(lang.err_tab_load ?? '')};
 
   function loadTab(tabId) {
     var $el = $('#' + tabId);
     if (!$el.length || $el.data('loaded')) return;
 
-    $el.html(loadingImage).load('scripts/tabs/' + tabId + '.php?<?= $q ?>', function (resp, status) {
+    $el.html(loadingImage).load('scripts/tabs/' + tabId + '.php?${q}', function (resp, status) {
       if (status === 'success') {
         $el.data('loaded', true);
         // reflow všech grafů po načtení
@@ -173,12 +152,12 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
     showTab(window.__initialHash || location.hash || '#aktualne');
 
     // Auto-refresh ajax části (interval z configu)
-    var ajaxRefreshMs = <?= (int)($ajaxRefreshSec ?? 0) ?> * 1000;
+    var ajaxRefreshMs = ${AJAX_REFRESH_SEC} * 1000;
     if (window.jQuery && ajaxRefreshMs > 0) {
       setInterval(function () {
         var $refresh = jQuery('.ajaxrefresh');
         $refresh.addClass('ajax-loading');
-        jQuery.get('scripts/ajax/aktualne.php?<?= $q ?>', function (data) {
+        jQuery.get('scripts/ajax/aktualne.php?${q}', function (data) {
           $refresh.html(data).removeClass('ajax-loading');
         }).fail(function () {
           $refresh.removeClass('ajax-loading');
@@ -193,38 +172,32 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
 
   <header class="roztahovak-modry">
     <div class="hlavicka container">
-      <div id="nadpis"><h1><?= $lang['hlavninadpis'] ?? 'Meteostanice Padařovice' ?> | <a href="https://tomaskrupicka.cz">ZPĚT NA BLOG</a></h1></div>
+      <div id="nadpis"><h1>${lang.hlavninadpis ?? 'Meteostanice Padařovice'} | <a href="https://tomaskrupicka.cz">ZPĚT NA BLOG</a></h1></div>
       <nav id="menu">
         <ul>
-          <?php
-            // $jazyky, $jednotky, $jednotkyVitr a $jednotkyTlak přijdou z variableCheck.php
-            echo renderMenuJazyky($l, array_keys($jazyky), $lang);
-            echo renderMenuJednotky($u, $jednotky);
-            echo renderMenuJednotkyVitr($uv, $jednotkyVitr);
-            echo renderMenuJednotkyTlak($ut, $jednotkyTlak);
-          ?>
+          ${renderMenuJazyky(url, l)}${renderMenuJednotky(url, u)}
         </ul>
       </nav>
     </div>
   </header>
 
-  <?php require_once __DIR__ . "/scripts/head.php"; ?>
+  ${hlavickaHtml}
 
   <!-- ───────────────────────────── Tabs ───────────────────────────── -->
   <div id="hlavni" class="container">
     <div id="oblastzalozek">
       <ul class="tabs">
-        <li><a href="#aktualne"><?= e($lang['aktualne'] ?? 'Aktuálně') ?></a></li>
-        <li><a href="#dlouhodoby-vyvoj"><?= e($lang['dlouhodobyvyvoj'] ?? 'Dlouhodobý vývoj') ?></a></li>
-        <li><a href="#statistiky"><?= e($lang['statistikytab'] ?? 'Statistiky') ?></a></li>
-        <li><a href="#rekordy"><?= e($lang['rekordytab'] ?? 'Rekordy') ?></a></li>
-        <li><a href="#historie"><?= e($lang['historie'] ?? 'Historie') ?></a></li>
+        <li><a href="#aktualne">${e(lang.aktualne ?? 'Aktuálně')}</a></li>
+        <li><a href="#dlouhodoby-vyvoj">${e(lang.dlouhodobyvyvoj ?? 'Dlouhodobý vývoj')}</a></li>
+        <li><a href="#statistiky">${e(lang.statistikytab ?? 'Statistiky')}</a></li>
+        <li><a href="#rekordy">${e(lang.rekordytab ?? 'Rekordy')}</a></li>
+        <li><a href="#historie">${e(lang.historie ?? 'Historie')}</a></li>
       </ul>
 
       <div class="panely">
         <!-- 1) Aktuálně – načítáme rovnou -->
         <div id="aktualne">
-          <?php require __DIR__ . "/scripts/tabs/aktualne.php"; ?>
+          ${aktualneHtml}
         </div>
 
         <!-- 2) Dlouhodobý vývoj – lazy -->
@@ -238,7 +211,7 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
 
         <!-- 5) Historie – načítáme rovnou (pokud chceš, může být i lazy) -->
         <div id="historie">
-          <?php require __DIR__ . "/scripts/tabs/historie.php"; ?>
+          ${historieHtml}
         </div>
       </div>
     </div>
@@ -247,9 +220,11 @@ $htmlLang = $l === 'cz' ? 'cs' : ($l === 'en' ? 'en' : 'cs');
 
   <footer class="roztahovak-modry">
     <div class="paticka container">
-      <p><?= e($lang['paticka'] ?? '') ?><a href="http://multi.tricker.cz" target="_blank">multi.tricker.cz</a>.</p>
+      <p>${e(lang.paticka ?? '')}<a href="http://multi.tricker.cz" target="_blank">multi.tricker.cz</a>.</p>
     </div>
   </footer>
 
 </body>
 </html>
+`;
+}

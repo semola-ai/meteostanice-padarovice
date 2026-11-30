@@ -1,44 +1,25 @@
 # Meteostanice Padařovice
 
-Webová aplikace pro **přehledné zobrazení měření** z meteostanice v Padařovicích: aktuální hodnoty, grafy, dlouhodobý vývoj, statistiky, rekordy a historie. Data vycházejí z **Ecowitt API** a z **vlastní databáze** (historické záznamy).
+Web s měřeními meteostanice v Padařovicích: aktuální hodnoty, grafy, dlouhodobý vývoj, statistiky, rekordy a historie.
 
-**Živá verze:** [tomaskrupicka.cz/meteostanice-padarovice](https://tomaskrupicka.cz/meteostanice-padarovice)
+**Živá verze:** [tomaskrupicka.cz/meteostanice-padarovice](https://tomaskrupicka.cz/meteostanice-padarovice/)
 
-## Co aplikace umí
+## Jak to funguje (od 2026-11, Cloudflare)
 
-- záložky: aktuální stav, dlouhodobý vývoj, statistiky, rekordy, historie  
-- **Highcharts** pro grafy, **jQuery UI** pro ovládání (např. výběr data)  
-- jazyky **cz / en** a jednotky teploty **°C / °F** (whitelist v `scripts/variableCheck.php`)  
-- pravidelné obnovení stránky a ajaxový refresh aktuálních hodnot (nastavitelné v konfiguraci)  
-- skript `scripts/dbinsert.php` pro zápis měření do databáze (cron na hostingu)
+- **Worker `tomaskrupicka-meteo`** (`worker/index.js`, nastavení `wrangler.jsonc`):
+  - časovač každou minutu stáhne aktuální hodnoty z Ecowitt API a uloží je do D1 (`worker/sber.js`), každých 10 minut přepočítá denní souhrny,
+  - stránky pod `/meteostanice-padarovice/` skládá z D1 (`worker/stranky/*.js`, port původních PHP šablon; adresy fragmentů `scripts/tabs/*.php` a `scripts/ajax/aktualne.php` zůstaly kvůli JavaScriptu na stránce),
+  - statické soubory (styly, obrázky) jsou v `public/` a jdou mimo Worker.
+- **Databáze D1 `meteostanice`**: `mereni` (minutová měření, stejné sloupce jako dřívější MySQL tabulka `history_cron_padarovice`, data od 2024-11-13) a `dny` (denní souhrny pro rekordy, statistiky a dlouhodobé grafy). Schéma v `migrations/`.
+- **Texty** v `worker/lang.js` (cz, en), klimatické normály v `worker/normaly.js`, sdílené funkce v `worker/lib.js`.
+- Jazyky cz/en a teplota °C/°F (parametry `ja`, `je`). Vítr v km/h, tlak v hPa.
+- **Secrets a proměnné** (jen v Cloudflare, ne v repu): `ECOWITT_APPLICATION_KEY`, `ECOWITT_API_KEY`, `ECOWITT_MAC`, `IPGEO_API_KEY`, `METEO_LAT`, `METEO_LON`.
 
-## Technologie
+## Vývoj
 
-PHP (mysqli), HTML/CSS, JavaScript (jQuery, Highcharts). Statické assety a PHP šablony bez frameworku.
+- Lokální vykreslení stránky proti ostré D1 (přes REST API, potřebuje `CLOUDFLARE_API_TOKEN` a `CLOUDFLARE_ACCOUNT_ID`):
+  `node tools/render.mjs '/meteostanice-padarovice/scripts/tabs/rekordy.php?ja=cz&je=C'`
+- Nasazení: `npx wrangler deploy` (zatím ručně). Migrace D1: `npx wrangler d1 migrations apply meteostanice --remote`.
+- Pozor na denní limit čtení D1 zdarma (5 mil. řádků): stránky čtou hlavně tabulku `dny` a mají mezipaměť. Při testování nečíst opakovaně celou tabulku `mereni`.
 
-## Pro vývojáře
-
-Repozitář obsahuje zdrojáky webu; **citlivé údaje nejsou v Gitu** — lokálně nebo na serveru se používá `config.php` vytvořený ze šablony.
-
-### Požadavky
-
-- PHP s rozšířením **mysqli**  
-- MySQL / MariaDB pro historická data (schéma podle vašeho nasazení)  
-- vlastní **Ecowitt** a případně **ipgeolocation.io** klíče v konfiguraci
-
-### Lokální spuštění
-
-1. Zkopíruj `config.example.php` → `config.php` a doplň údaje k DB a API (**Ecowitt**, případně **ipgeolocation.io**).  
-2. Stav oblohy u aktuálního počasí se počítá z **Open-Meteo** (bez API klíče, funguje i v noci) podle souřadnic `$ipgeo['lat']`/`['long']`.  
-3. Nastav `$appBasePath`: prázdný řetězec pro kořen webu, nebo cestu k podadresáři (např. `/meteostanice-padarovice`).  
-4. V kořeni projektu např. `php -S localhost:8080` a otevři prohlížeč.
-
-Soubor `config.php` je v `.gitignore` — do commitů patří jen `config.example.php`.
-
-### Nasazení a CI (pro správce)
-
-Po pushi na větev `main` může běžet GitHub Action [`.github/workflows/deploy-ftp.yml`](.github/workflows/deploy-ftp.yml), která nahraje soubory na FTP. V repozitáři je potřeba nastavit secrets `FTP_SERVER`, `FTP_USERNAME`, `FTP_PASSWORD`, `FTP_SERVER_DIR` (cílová složka na hostingu včetně koncového `/`). `config.php` workflow neposílá — na produkci musí zůstat váš vlastní soubor.
-
----
-
-V zápatí a v kódu je uvedeno autorství **Tomáš Krupička**, **Michal Ševčík**; původní koncept vychází z prostředí [multi.tricker.cz](http://multi.tricker.cz). Tento repozitář slouží k provozu stanice v **Padařovicích**.
+Původní PHP verze (MySQL, WEDOS, cron `dbinsert.php`) je v historii gitu. Autorství: Tomáš Krupička, Michal Ševčík; původní koncept [multi.tricker.cz](http://multi.tricker.cz).
