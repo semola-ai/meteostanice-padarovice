@@ -79,8 +79,10 @@ export default {
   },
 };
 
-// Přepočet denních souhrnů pro dnešek a včerejšek (každých 10 minut).
+// Přepočet denních souhrnů pro dnešek (každých 10 minut); v první hodině po půlnoci i pro včerejšek,
+// ať se doplní jeho poslední minuty. Celé dva dny při každém běhu by zbytečně četly ~1 mil. řádků D1 denně.
 export async function prepocetDnu(env) {
-  const od = posunDen(mistniCas().ymd, -1);
+  const now = mistniCas();
+  const od = now.hms < '01:00:00' ? posunDen(now.ymd, -1) : now.ymd;
   await env.DB.prepare(PREPOCET_DNU).bind(od).run();
 }
